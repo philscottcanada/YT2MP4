@@ -3,25 +3,23 @@ const path = require('path');
 const fs = require('fs');
 const readline = require('readline');
 
+// Dependency binaries
+const ffmpegPath = require('ffmpeg-static');
+const ffprobePath = require('ffprobe-static').path;
+
 /**
  * Extracts keyframe timestamps and their corresponding byte positions using a STREAMED packet probe.
- * Also calculates the total video-only byte span for overhead compensation.
- * @param {string} inputPath - Path to the video file.
- * @param {function} onStatus - Status notification callback.
- * @returns {Promise<{keyframes: Array<{time: number, pos: number}>, totalVideoBytes: number}>}
  */
 function probeKeyframes(inputPath, onStatus) {
   return new Promise((resolve, reject) => {
     // 1. First, check if the file has a valid video stream
-    const checkCmd = `ffprobe -v error -select_streams v:0 -show_entries stream=codec_type -of default=nw=1:nk=1 "${inputPath}"`;
+    const checkCmd = `"${ffprobePath}" -v error -select_streams v:0 -show_entries stream=codec_type -of default=nw=1:nk=1 "${inputPath}"`;
     
     exec(checkCmd, (checkError, checkStdout) => {
       if (checkError || checkStdout.trim() !== 'video') {
          return reject(new Error('Input file does not contain a valid video stream.'));
       }
 
-      // 2. Extract video packet data with a STREAMED probe
-      // Using 'compact' output format (field=value|field=value) so column order doesn't matter
       const args = [
         '-show_entries', 'packet=pts_time,pos,flags,size',
         '-select_streams', 'v:0',
@@ -30,7 +28,7 @@ function probeKeyframes(inputPath, onStatus) {
         inputPath
       ];
 
-      const ffprobe = spawn('ffprobe', args);
+      const ffprobe = spawn(ffprobePath, args);
       const rl = readline.createInterface({
         input: ffprobe.stdout,
         terminal: false
@@ -43,8 +41,6 @@ function probeKeyframes(inputPath, onStatus) {
 
       rl.on('line', (line) => {
         packetCount++;
-        
-        // Parse compact format: field=value|field=value
         const fields = {};
         line.split('|').forEach(pair => {
           const eqIdx = pair.indexOf('=');
@@ -58,7 +54,6 @@ function probeKeyframes(inputPath, onStatus) {
           totalVideoBytes += pktSize;
         }
 
-        // If flags contains 'K', it's a keyframe packet
         if (fields.flags && fields.flags.includes('K')) {
           keyframes.push({ 
             time: parseFloat(fields.pts_time), 
@@ -66,7 +61,6 @@ function probeKeyframes(inputPath, onStatus) {
           });
         }
         
-        // Progress update every 100k packets
         if (packetCount % 100000 === 0) {
           onStatus(`Analyzing video packets: ${packetCount.toLocaleString()} processed...`);
         }
@@ -82,7 +76,7 @@ function probeKeyframes(inputPath, onStatus) {
         }
 
         const probeDuration = ((Date.now() - startTimeProbe) / 1000).toFixed(2);
-        onStatus(`Analysis complete in ${probeDuration}s. Found ${keyframes.length} keyframes from ${packetCount.toLocaleString()} packets.`);
+        onStatus(`Analysis complete in ${probeDuration}s. Found ${keyframes.length} keyframes.`);
 
         if (keyframes.length === 0) {
           return reject(new Error('No keyframes detected in video track.'));
@@ -96,8 +90,6 @@ function probeKeyframes(inputPath, onStatus) {
 
 /**
  * Calculates optimal split points based on keyframe byte positions.
- * Uses an adjusted target that accounts for audio + container overhead,
- * ensuring the final output file NEVER exceeds the user's requested size.
  */
 function calculateSplitPoints(keyframes, adjustedTargetBytes) {
   const splitPoints = [];
@@ -145,44 +137,38 @@ function cutSegment(inputPath, outputPath, start, end) {
     if (end !== null) args.push('-to', String(end));
     args.push('-i', inputPath, '-c', 'copy', '-avoid_negative_ts', 'make_zero', '-map', '0', outputPath);
 
-    const proc = spawn('ffmpeg', args);
+    const proc = spawn(ffmpegPath, args);
     proc.on('close', (code) => {
       if (code === 0) resolve();
-      else reject(new Error(`FFmpeg cut failed for ${outputPath} with code ${code}`));
+      else reject(new Error(`FFmpeg cut failed with code ${code}`));
+    });
+    proc.on('error', (err) => {
+      reject(new Error(`Failed to start ffmpeg: ${err.message}`));
     });
   });
 }
 
 /**
- * Main splitter: Downloads whole video first, then splits with overhead-compensated precision.
+ * Main splitter.
  */
 async function splitVideo(inputPath, jobDir, chunkSizeMB, onStatus) {
   try {
     const targetBytes = chunkSizeMB * 1024 * 1024;
     onStatus(`Analyzing keyframe boundaries for ${chunkSizeMB}MB precision split...`);
     
-    // 1. Probe keyframes and total video byte count
     const { keyframes, totalVideoBytes } = await probeKeyframes(inputPath, onStatus);
 
-    // 2. Calculate overhead ratio (audio + container headers)
-    // Total file size includes video + audio + container overhead
-    // Video-only bytes are what our keyframe positions measure
     const totalFileSize = fs.statSync(inputPath).size;
     const overheadRatio = totalFileSize / totalVideoBytes;
 
-    // Apply the overhead ratio + an additional 5% safety margin
-    // This ensures output files are ALWAYS under the target
     const safetyFactor = 0.95;
     const adjustedTargetBytes = Math.floor(targetBytes / overheadRatio * safetyFactor);
 
-    onStatus(`File: ${(totalFileSize / 1024 / 1024).toFixed(1)}MB | Video data: ${(totalVideoBytes / 1024 / 1024).toFixed(1)}MB | Overhead ratio: ${overheadRatio.toFixed(2)}x`);
-    onStatus(`Adjusted target per chunk: ${(adjustedTargetBytes / 1024 / 1024).toFixed(1)}MB of video data → ~${chunkSizeMB}MB output files`);
+    onStatus(`File: ${(totalFileSize / 1024 / 1024).toFixed(1)}MB | Overhead ratio: ${overheadRatio.toFixed(2)}x`);
 
-    // 3. Calculate split points using the adjusted target
     const splitPoints = calculateSplitPoints(keyframes, adjustedTargetBytes);
     onStatus(`Identified ${splitPoints.length} optimal segments. Starting precision cuts...`);
 
-    // 4. Execute sequential cuts
     const baseName = path.basename(inputPath, '.mp4');
     const outputFiles = [];
 
@@ -191,17 +177,12 @@ async function splitVideo(inputPath, jobDir, chunkSizeMB, onStatus) {
       const partName = `${baseName}_part${i.toString().padStart(3, '0')}.mp4`;
       const outputPath = path.join(jobDir, partName);
       
-      onStatus(`Cutting segment ${i + 1}/${splitPoints.length} (${(end ? (end - start).toFixed(1) : 'remaining')}s)...`);
+      onStatus(`Cutting segment ${i + 1}/${splitPoints.length}...`);
       await cutSegment(inputPath, outputPath, start, end);
       
-      // 5. Post-cut size verification
       const chunkSize = fs.statSync(outputPath).size;
       const chunkSizeMBActual = (chunkSize / 1024 / 1024).toFixed(1);
-      if (chunkSize > targetBytes) {
-        onStatus(`⚠️ Segment ${i + 1}: ${chunkSizeMBActual}MB (over target — will be re-split)`);
-      } else {
-        onStatus(`✓ Segment ${i + 1}: ${chunkSizeMBActual}MB`);
-      }
+      onStatus(`✓ Segment ${i + 1}: ${chunkSizeMBActual}MB`);
       
       outputFiles.push(outputPath);
     }

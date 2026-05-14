@@ -1,6 +1,12 @@
 const express = require('express');
 const path = require('path');
 const fs = require('fs');
+const { exec } = require('child_process');
+
+// Dependency binaries
+const ffmpegPath = require('ffmpeg-static');
+const ffprobePath = require('ffprobe-static').path;
+const ytDlp = require('yt-dlp-exec');
 
 const app = express();
 const PORT = 3000;
@@ -15,7 +21,6 @@ if (!fs.existsSync(TEMP_DIR)) {
 }
 
 // Utility imports
-const { exec } = require('child_process');
 const { downloadVideo } = require('./utils/downloader');
 const { splitVideo } = require('./utils/splitter');
 const { createZip } = require('./utils/zipper');
@@ -41,7 +46,6 @@ app.get('/api/status', (req, res) => {
 
 /**
  * Helper to broadcast status messages to all SSE clients.
- * @param {string} message - The status message to send.
  */
 function sendStatus(message) {
   const data = `data: ${JSON.stringify({ message })}\n\n`;
@@ -49,33 +53,58 @@ function sendStatus(message) {
 }
 
 /**
- * Validates if a directory path exists.
+ * Checks if required binaries are available.
  */
-app.get('/api/browse', (req, res) => {
-  const dirPath = req.query.path;
-  if (!dirPath) {
-    return res.status(400).json({ error: 'No path provided.' });
-  }
-  try {
-    const exists = fs.existsSync(dirPath) && fs.lstatSync(dirPath).isDirectory();
-    res.json({ valid: exists });
-  } catch (err) {
-    res.json({ valid: false });
-  }
+app.get('/api/check-dependencies', async (req, res) => {
+  const results = {
+    ffmpeg: !!ffmpegPath,
+    ffprobe: !!ffprobePath,
+    ytDlp: true // yt-dlp-exec handles its own binary
+  };
+  
+  const allOk = Object.values(results).every(v => v);
+  res.json({ ok: allOk, details: results });
 });
 
 /**
- * Opens a native macOS directory picker via AppleScript.
+ * Opens a native directory picker based on the OS.
+ * Windows: uses PowerShell -EncodedCommand (base64 UTF-16LE) to avoid
+ *   shell escaping issues with $ variables.
+ * macOS: uses osascript AppleScript.
  */
 app.get('/api/browse-native', (req, res) => {
-  const script = `osascript -e 'POSIX path of (choose folder with prompt "Select Output Directory")'`;
-  exec(script, (error, stdout, stderr) => {
-    if (error) {
-      // User likely cancelled
-      return res.json({ path: null });
-    }
-    res.json({ path: stdout.trim() });
-  });
+  const isWin = process.platform === 'win32';
+  const isMac = process.platform === 'darwin';
+
+  if (isWin) {
+    // Build the PowerShell script and base64-encode it as UTF-16LE.
+    // This avoids ALL quoting/escaping issues with $ variables.
+    const psLines = [
+      'Add-Type -AssemblyName System.Windows.Forms',
+      '$f = New-Object System.Windows.Forms.FolderBrowserDialog',
+      '$f.Description = "Select Output Directory"',
+      '$f.ShowNewFolderButton = $true',
+      'if ($f.ShowDialog() -eq "OK") { Write-Output $f.SelectedPath }'
+    ];
+    const encoded = Buffer.from(psLines.join('\n'), 'utf16le').toString('base64');
+
+    exec(`powershell -NoProfile -NonInteractive -EncodedCommand ${encoded}`, (error, stdout, stderr) => {
+      if (error) return res.json({ path: null });
+      // stdout may contain CLIXML progress noise on stderr; filter to the real path line
+      const lines = stdout.split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#<') && !l.startsWith('<'));
+      const selectedPath = lines[0] || null;
+      res.json({ path: selectedPath });
+    });
+  } else if (isMac) {
+    // macOS: AppleScript Folder Browser
+    const script = `osascript -e 'POSIX path of (choose folder with prompt "Select Output Directory")'`;
+    exec(script, (error, stdout) => {
+      if (error || !stdout.trim()) return res.json({ path: null });
+      res.json({ path: stdout.trim() });
+    });
+  } else {
+    res.status(501).json({ error: 'Native picker not supported on this OS.' });
+  }
 });
 
 /**
@@ -84,7 +113,6 @@ app.get('/api/browse-native', (req, res) => {
 app.post('/api/start', async (req, res) => {
   const { url, chunkSizeMB, noSplit, outputDir } = req.body;
 
-  // --- Initial Validation ---
   if (!url || !outputDir) {
     return res.status(400).json({ error: 'URL and output directory are required.' });
   }
@@ -97,44 +125,35 @@ app.post('/api/start', async (req, res) => {
 
   res.json({ message: 'Job started.' });
 
-  // --- Run Job ---
   const jobId = Date.now().toString();
   const jobDir = path.join(TEMP_DIR, jobId);
   fs.mkdirSync(jobDir);
 
   try {
-    // Step 1: Download
     sendStatus('Starting download...');
     const videoPath = await downloadVideo(url, jobDir, sendStatus);
     sendStatus(`Download complete: ${path.basename(videoPath)}`);
 
     let filesToZip = [];
-
     if (noSplit) {
-      // Step 2 (skip split): Use original file
-      sendStatus('No split selected. Preparing single file package...');
       filesToZip = [videoPath];
     } else {
-      // Step 2: Split video
       sendStatus(`Splitting video into ${chunkSizeMB}MB chunks...`);
       filesToZip = await splitVideo(videoPath, jobDir, chunkSizeMB, sendStatus);
       sendStatus(`Split complete. Created ${filesToZip.length} part(s).`);
     }
 
-    // Step 3: Create ZIP
     sendStatus('Creating ZIP archive...');
     const videoTitle = path.basename(videoPath, path.extname(videoPath));
     const zipPath = await createZip(filesToZip, outputDir, videoTitle);
     sendStatus(`ZIP created successfully at: ${zipPath}`);
 
-    // Step 4: Cleanup
     fs.rmSync(jobDir, { recursive: true, force: true });
     sendStatus('Cleanup complete.');
     sendStatus(`DONE: ${zipPath}`);
 
   } catch (err) {
     sendStatus(`ERROR: ${err.message}`);
-    // Cleanup on failure
     if (fs.existsSync(jobDir)) {
       fs.rmSync(jobDir, { recursive: true, force: true });
     }

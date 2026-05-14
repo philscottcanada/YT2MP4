@@ -6,6 +6,26 @@ const validateBtn    = document.getElementById('validateBtn');
 const startBtn       = document.getElementById('startBtn');
 const statusLog      = document.getElementById('statusLog');
 
+// Check for dependencies on load
+window.addEventListener('DOMContentLoaded', async () => {
+    try {
+        const response = await fetch('/api/check-dependencies');
+        const data = await response.json();
+        
+        if (!data.ok) {
+            const missing = Object.entries(data.details)
+                .filter(([_, ok]) => !ok)
+                .map(([name]) => name)
+                .join(', ');
+            appendStatus(`⚠️ System warning: Missing binaries (${missing}). The app may not function correctly.`, 'error');
+        } else {
+            appendStatus('✅ System check: All dependencies are ready.', 'info');
+        }
+    } catch (err) {
+        appendStatus('Failed to verify system dependencies.', 'error');
+    }
+});
+
 /**
  * Toggles the chunk size input based on the "No Split" checkbox.
  */
@@ -47,7 +67,6 @@ startBtn.addEventListener('click', async () => {
     const noSplit = noSplitCheck.checked;
     const outputDir = outputDirInput.value.trim();
 
-    // Basic Validation
     if (!url) return appendStatus('YouTube URL is required.', 'error');
     if (!isValidYoutubeUrl(url)) return appendStatus('Invalid YouTube URL format.', 'error');
     if (!outputDir) return appendStatus('Output directory is required.', 'error');
@@ -55,12 +74,10 @@ startBtn.addEventListener('click', async () => {
         return appendStatus('Please provide a valid chunk size.', 'error');
     }
 
-    // Reset UI
     statusLog.innerHTML = '';
     startBtn.disabled = true;
     startBtn.textContent = 'Processing...';
 
-    // 1. Subscribe to SSE Status Updates
     const eventSource = new EventSource('/api/status');
     
     eventSource.onmessage = (event) => {
@@ -73,7 +90,6 @@ startBtn.addEventListener('click', async () => {
 
         appendStatus(message, type);
 
-        // Close connection if finished or error
         if (type === 'done' || type === 'error') {
             eventSource.close();
             startBtn.disabled = false;
@@ -88,7 +104,6 @@ startBtn.addEventListener('click', async () => {
         startBtn.textContent = 'Start Processing';
     };
 
-    // 2. Trigger the Job
     try {
         const response = await fetch('/api/start', {
             method: 'POST',
@@ -111,9 +126,6 @@ startBtn.addEventListener('click', async () => {
     }
 });
 
-/**
- * Utility: Appends a status message to the UI terminal.
- */
 function appendStatus(message, type = '') {
     const div = document.createElement('div');
     if (type) div.className = type;
@@ -122,9 +134,6 @@ function appendStatus(message, type = '') {
     statusLog.scrollTop = statusLog.scrollHeight;
 }
 
-/**
- * Utility: Checks if a string looks like a YouTube URL.
- */
 function isValidYoutubeUrl(url) {
     const regex = /^(https?:\/\/)?(www\.)?(youtube\.com|youtu\.be)\/.+$/;
     return regex.test(url);

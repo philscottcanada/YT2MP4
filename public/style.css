@@ -263,8 +263,8 @@ input:disabled {
   margin-bottom: 4px;
 }
 
-.status-log .error { color: var(--status-red); }
-.status-log .done  { color: var(--status-green); font-weight: bold; }
+.status-log .error { color: var(--status-red); font-weight: 500; }
+.status-log .done  { color: var(--status-green); font-weight: bold; border-top: 1px dashed #334155; padding-top: 8px; margin-top: 8px; }
 .status-log .info  { color: var(--status-blue); }
 
 /* Scrollbar */
